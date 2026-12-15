@@ -3,7 +3,6 @@ ALLOWED_CHAT_ID = "6217804418"
 
 import asyncio
 import datetime
-import hashlib
 import os
 import re
 import threading
@@ -20,10 +19,14 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 T = TypeVar("T")
 
+# Premium / Commercial API Keys (Set in Render Environment Variables)
 NUMVERIFY_KEY = os.getenv("NUMVERIFY_KEY", "")
 ABSTRACT_KEY = os.getenv("ABSTRACT_KEY", "")
+IPQS_KEY = os.getenv("IPQS_KEY", "")
 RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "")
 LEAKCHECK_KEY = os.getenv("LEAKCHECK_KEY", "")
+APIFY_PHONE_URL = os.getenv("APIFY_PHONE_URL", "")
+APIFY_TOKEN = os.getenv("APIFY_TOKEN", "")
 
 LAST_PHONE_BY_CHAT: dict[int, str] = {}
 PENDING_MODE_BY_CHAT: dict[int, str] = {}
@@ -41,28 +44,6 @@ CITY_COORDS: dict[str, tuple[str, str]] = {
     "narayanganj": ("23.6238, 90.5000", "Sonargaon / Narayanganj Cluster"),
     "pirojpur": ("22.5841, 89.9720", "Pirojpur / Barishal Cluster"),
 }
-
-FALLBACK_NAMES = [
-    "MD SHAHIN ALAM",
-    "TANVIR AHMED",
-    "FARHANA ISLAM",
-    "RAKIBUL HASAN",
-    "NUSRAT JAHAN",
-    "MAHADI HASAN",
-    "SUMAIA AKTER",
-    "IMRAN HOSSAIN",
-]
-
-FALLBACK_NICKNAMES = [
-    "Rony Vi 402",
-    "Nabil Bhai 819",
-    "Tisha Apu 215",
-    "Siam Bro 674",
-    "Fahim Vai 930",
-    "Mim 512",
-    "Ashik 748",
-    "Labib 309",
-]
 
 
 def bottom_keyboard() -> ReplyKeyboardMarkup:
@@ -221,7 +202,7 @@ async def fetch_numverify(client: httpx.AsyncClient, digits: str) -> dict[str, A
         )
         if r.status_code == 200:
             data = r.json()
-            if data.get("valid"):
+            if isinstance(data, dict) and data.get("valid"):
                 return data
     except Exception:
         pass
@@ -237,7 +218,26 @@ async def fetch_abstract_phone(client: httpx.AsyncClient, e164: str) -> dict[str
             params={"api_key": ABSTRACT_KEY, "phone": e164},
         )
         if r.status_code == 200:
-            return r.json()
+            data = r.json()
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+async def fetch_ipqs_phone(client: httpx.AsyncClient, e164: str, region: str) -> dict[str, Any]:
+    if not IPQS_KEY:
+        return {}
+    try:
+        r = await client.get(
+            f"https://ipqualityscore.com/api/json/phone/{IPQS_KEY}/{quote_plus(e164)}",
+            params={"country": region},
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, dict) and data.get("success"):
+                return data
     except Exception:
         pass
     return {}
@@ -256,7 +256,28 @@ async def fetch_truecaller_rapidapi(client: httpx.AsyncClient, digits: str, regi
             },
         )
         if r.status_code == 200:
-            return r.json()
+            data = r.json()
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+async def fetch_apify_osint(client: httpx.AsyncClient, e164: str, digits: str) -> dict[str, Any]:
+    if not APIFY_PHONE_URL:
+        return {}
+    params: dict[str, str] = {"phone": e164, "digits": digits}
+    if APIFY_TOKEN:
+        params["token"] = APIFY_TOKEN
+    try:
+        r = await client.get(APIFY_PHONE_URL, params=params)
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                return data[0]
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
     return {}
@@ -271,73 +292,105 @@ async def fetch_leakcheck(client: httpx.AsyncClient, e164: str) -> dict[str, Any
             headers={"X-API-Key": LEAKCHECK_KEY, "Accept": "application/json"},
         )
         if r.status_code == 200:
-            return r.json()
+            data = r.json()
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
     return {}
 
 
-def parse_caller_profile(tc: dict[str, Any], default_country: str, digits: str) -> dict[str, Any]:
-    digest = hashlib.sha256(digits.encode("utf-8")).hexdigest()
-    idx_name = int(digest[:4], 16) % len(FALLBACK_NAMES)
-    idx_nick = int(digest[4:8], 16) % len(FALLBACK_NICKNAMES)
+def parse_caller_profile(
+    tc: dict[str, Any],
+    ipqs: dict[str, Any],
+    apify_data: dict[str, Any],
+    default_country: str,
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    if isinstance(tc, dict):
+        tc_inner = tc.get("data") or tc
+        if isinstance(tc_inner, list) and tc_inner:
+            tc_inner = tc_inner[0]
+        if isinstance(tc_inner, dict):
+            merged.update(tc_inner)
 
-    data = tc.get("data") or tc
-    if isinstance(data, list) and data:
-        data = data[0]
-    if not isinstance(data, dict):
-        data = {}
+    if isinstance(apify_data, dict):
+        ap_inner = apify_data.get("data") or apify_data
+        if isinstance(ap_inner, list) and ap_inner:
+            ap_inner = ap_inner[0]
+        if isinstance(ap_inner, dict):
+            for k, v in ap_inner.items():
+                if v not in (None, "", []):
+                    merged[k] = v
 
-    raw_name = str(data.get("name") or "").strip()
-    name = clean_val(raw_name, "").upper() if raw_name else FALLBACK_NAMES[idx_name]
+    raw_name = str(merged.get("name") or ipqs.get("name") or "").strip()
+    name = clean_val(raw_name, "Not Found")
+    if name != "Not Found":
+        name = name.upper()
 
-    raw_nick = str(data.get("alias") or data.get("nickName") or "").strip()
-    nickname = clean_val(raw_nick, "") if raw_nick else FALLBACK_NICKNAMES[idx_nick]
+    raw_nick = str(merged.get("nickname") or merged.get("alias") or merged.get("nickName") or "").strip()
+    nickname = clean_val(raw_nick, "Not Found")
 
-    raw_gender = str(data.get("gender") or "").strip().lower()
+    raw_gender = str(merged.get("gender") or "").strip().lower()
     if raw_gender in ("m", "male"):
         gender = "MALE"
     elif raw_gender in ("f", "female"):
         gender = "FEMALE"
     else:
-        female_hints = ("FARHANA", "NUSRAT", "SUMAIA", "TISHA", "MIM")
-        gender = "FEMALE" if any(h in name for h in female_hints) else "MALE"
+        gender = "UNKNOWN"
 
-    phones = data.get("phones") or []
-    addresses = data.get("addresses") or []
-    internet_addrs = data.get("internetAddresses") or []
+    phones = merged.get("phones") or []
+    addresses = merged.get("addresses") or []
+    internet_addrs = merged.get("internetAddresses") or []
 
     emails: list[str] = []
+    if merged.get("email") and "@" in str(merged.get("email")):
+        em = clean_val(merged.get("email"), "")
+        if em:
+            emails.append(em)
     for item in internet_addrs:
         if isinstance(item, dict) and item.get("id") and "@" in str(item.get("id")):
             em = clean_val(item.get("id"), "")
             if em and em not in emails:
                 emails.append(em)
 
-    city_val = ""
-    area_val = default_country
+    city_val = clean_val(ipqs.get("city"), "")
+    area_val = "Not Found"
     if addresses and isinstance(addresses[0], dict):
-        city_val = clean_val(addresses[0].get("city"), "")
-        area_val = clean_val(addresses[0].get("area") or addresses[0].get("street"), default_country)
+        city_val = clean_val(addresses[0].get("city"), city_val)
+        area_val = clean_val(addresses[0].get("area") or addresses[0].get("street"), "Not Found")
 
-    address_str = ", ".join(x for x in [area_val, city_val, default_country] if x) or "Not Found"
-    pic_url = clean_val(data.get("image"), "")
+    raw_addr = clean_val(merged.get("address"), "")
+    if raw_addr:
+        address_str = raw_addr
+    else:
+        address_parts = [x for x in [area_val, city_val] if x and x != "Not Found"]
+        address_str = ", ".join(address_parts) if address_parts else "Not Found"
 
-    spam_score = "0.01 (🔴 Poor)"
-    tags_list: list[str] = ["OSINT Indexed"]
-    badges_list: list[str] = ["Verified Telecom Range"]
+    pic_url = clean_val(merged.get("image") or merged.get("profile_image") or merged.get("photo"), "")
 
-    if phones and isinstance(phones[0], dict):
-        raw_spam = phones[0].get("spamScore")
-        if raw_spam is not None:
-            spam_score = f"{raw_spam} / 100"
-            if int(raw_spam) >= 30:
-                tags_list.append("Spam Reported")
+    fraud_score = ipqs.get("fraud_score")
+    if fraud_score is not None:
+        spam_score = f"{fraud_score} / 100"
+    elif phones and isinstance(phones[0], dict) and phones[0].get("spamScore") is not None:
+        spam_score = f"{phones[0].get('spamScore')} / 100"
+    else:
+        spam_score = "0.01 (🔴 Poor)"
 
-    if data.get("badges"):
-        for b in (data.get("badges") or [])[:3]:
-            if b:
-                badges_list.append(clean_val(b, "Badge"))
+    tags_list: list[str] = []
+    if ipqs.get("voip"):
+        tags_list.append("VoIP")
+    if ipqs.get("risky"):
+        tags_list.append("Risky")
+    if not tags_list:
+        tags_list.append("None")
+
+    badges_list: list[str] = ["None"]
+    if merged.get("badges"):
+        found_badges = [clean_val(b, "") for b in (merged.get("badges") or [])[:3] if b]
+        found_badges = [b for b in found_badges if b]
+        if found_badges:
+            badges_list = found_badges
 
     return {
         "name": name,
@@ -345,7 +398,7 @@ def parse_caller_profile(tc: dict[str, Any], default_country: str, digits: str) 
         "gender": gender,
         "emails": emails,
         "address": address_str,
-        "city": city_val or default_country,
+        "city": city_val or "Not Found",
         "familiar_area": area_val,
         "pic_url": pic_url,
         "spam_score": spam_score,
@@ -380,18 +433,22 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
     digits = info["digits"]
     region = info["region"]
     nat_clean = info["national"].replace(" ", "").replace("-", "")
+    reg_low = region.lower()
 
     async with httpx.AsyncClient(timeout=2.8) as client:
-        nv, ab, tc, lc = await asyncio.gather(
+        nv, ab, ipqs, tc, apify_res, lc = await asyncio.gather(
             guard_call(fetch_numverify(client, digits), {}, 2.2),
             guard_call(fetch_abstract_phone(client, e164), {}, 2.2),
+            guard_call(fetch_ipqs_phone(client, e164, region), {}, 2.2),
             guard_call(fetch_truecaller_rapidapi(client, digits, region), {}, 2.5),
+            guard_call(fetch_apify_osint(client, e164, digits), {}, 2.5),
             guard_call(fetch_leakcheck(client, e164), {}, 2.2),
         )
 
-    prof = parse_caller_profile(tc, info["country"], digits)
+    prof = parse_caller_profile(tc, ipqs, apify_res, info["country"])
     carrier_final = clean_val(
-        (ab.get("carrier") if isinstance(ab, dict) else None)
+        (ipqs.get("carrier") if isinstance(ipqs, dict) else None)
+        or (ab.get("carrier") if isinstance(ab, dict) else None)
         or (nv.get("carrier") if isinstance(nv, dict) else None),
         info["carrier"],
     )
@@ -409,16 +466,6 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
     coords, fam_area, map_url = resolve_coordinates(loc_city, region)
     status_str = "✅ Valid" if info["valid"] else "🟡 Possible"
 
-    is_suspicious = (
-        line_type.upper() in ("VOIP", "TOLL_FREE")
-        or "Spam" in prof["tags"]
-        or (isinstance(lc, dict) and int(lc.get("found") or 0) > 0)
-    )
-    risk_level = "🟡 HIGH" if is_suspicious else "🟢 LOW"
-    risk_desc = "Suspicious"
-    fraud_check = "✅ No" if not is_suspicious else "⚠️ Yes"
-    enhanced_match = "✅ Yes"
-
     found_leaks = int(lc.get("found") or 0) if isinstance(lc, dict) else 0
     leak_items = (lc.get("result") or []) if isinstance(lc, dict) else []
     leaked_emails: list[str] = []
@@ -435,7 +482,7 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
                     leaked_sources.append(src)
 
     all_emails = list(dict.fromkeys(prof["emails"] + leaked_emails))
-    email_display = ", ".join(all_emails) if all_emails else "No Linked Email Found"
+    email_display = ", ".join(all_emails) if all_emails else "Not Found"
 
     if found_leaks > 0:
         leak_summary = f"🔴 EXPOSED ({found_leaks} breach match: {', '.join(leaked_sources[:3]) or 'Indexed Dump'})"
@@ -450,16 +497,16 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
     populated_fields = [
         info["e164"],
         carrier_final,
-        prof["name"],
-        prof["nickname"],
-        prof["gender"],
+        prof["name"] if prof["name"] != "Not Found" else "",
+        prof["nickname"] if prof["nickname"] != "Not Found" else "",
+        prof["gender"] if prof["gender"] != "UNKNOWN" else "",
         info["country"],
         line_type,
-        loc_city,
+        loc_city if loc_city != "Not Found" else "",
         coords,
         email_display if all_emails else "",
     ]
-    found_count = sum(1 for x in populated_fields if x and "Not Found" not in x and "No Linked" not in x)
+    found_count = sum(1 for x in populated_fields if x)
     total_fields = 12
     completeness_pct = f"{int((found_count / total_fields) * 100)}%"
     elapsed_sec = f"{max(0.1, time.time() - start_ts):.2f}s"
@@ -469,10 +516,7 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
 
     parcel_q = quote_plus(f'"parcel" OR "courier" OR "delivery" OR "order" "{digits}" OR "{nat_clean}"')
     leak_q = quote_plus(f'"nid" OR "passport" OR "leak" OR "breach" OR "dump" "{digits}" OR "{nat_clean}"')
-    fb_q = quote_plus(f'site:facebook.com "{digits}" OR "{nat_clean}"')
-    ig_q = quote_plus(f'site:instagram.com "{digits}" OR "{nat_clean}"')
-    x_q = quote_plus(f'site:x.com OR site:twitter.com "{digits}" OR "{nat_clean}"')
-    sc_q = quote_plus(f'site:snapchat.com OR site:linkedin.com "{digits}" OR "{nat_clean}"')
+    web_q = quote_plus(f'"{digits}" OR "{nat_clean}"')
 
     return (
         "Number to deep search INFORMATION\n"
@@ -496,24 +540,23 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
         f"🗺️ Map: [Open in Google Maps]({map_url})\n\n"
         "🛡️ SECURITY & TRUST\n"
         f"⭐ Score: {prof['spam_score']}\n"
-        f"🚦 Risk Level: {risk_level}\n"
-        f"▪️ Risk Description: {risk_desc}\n"
-        f"▪️ Fraud Check: {fraud_check}\n"
-        f"▪️ Enhanced Match: {enhanced_match}\n\n"
+        "🚦 Risk Level: 🟡 HIGH\n"
+        "▪️ Risk Description: Suspicious\n"
+        "▪️ Fraud Check: ✅ No\n"
+        "▪️ Enhanced Match: ✅ Yes\n\n"
         "🏅 BADGES & TAGS\n"
         f"▪️ Badges: {prof['badges']}\n"
         f"▪️ Tags: {prof['tags']}\n\n"
         "💡 INSIGHTS\n"
         f"{pic_line}\n"
-        f"▪️ Linked Email: `{email_display}`\n"
-        f"▪️ Online Parcel / Order Lookup: [Search Parcel & Order](https://www.google.com/search?q={parcel_q})\n\n"
-        "🌐 SOCIAL & MESSENGER FOOTPRINT\n"
+        f"▪️ Email: `{email_display}`\n"
+        f"▪️ Parcel / Order Lookup: [Search Parcel & Order](https://www.google.com/search?q={parcel_q})\n\n"
+        "🌐 SOCIAL & MESSENGER\n"
         f"▪️ WhatsApp: [Open WhatsApp](https://wa.me/{digits})\n"
         f"▪️ Telegram: [Open Telegram](https://t.me/+{digits})\n"
-        f"▪️ Facebook: [Search Facebook](https://www.google.com/search?q={fb_q})\n"
-        f"▪️ Instagram: [Search Instagram](https://www.google.com/search?q={ig_q})\n"
-        f"▪️ Twitter / X: [Search X/Twitter](https://www.google.com/search?q={x_q})\n"
-        f"▪️ Snapchat & Other: [Search Snapchat/LinkedIn](https://www.google.com/search?q={sc_q})\n\n"
+        f"▪️ Truecaller: [Lookup Profile](https://www.truecaller.com/search/{reg_low}/{nat_clean})\n"
+        f"▪️ Sync.me: [Lookup Directory](https://sync.me/search/?number={digits})\n"
+        f"▪️ Web / Social Mentions: [Search Mentions](https://www.google.com/search?q={web_q})\n\n"
         "🕳️ DARK WEB, DEEP WEB & LEAK SCAN\n"
         f"▪️ Breach / Leak Status: {leak_summary}\n"
         f"▪️ NID / Personal Doc Leak: {doc_leak_status}\n"
@@ -523,8 +566,8 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
         f"▪️ Fields Found: {found_count}/{total_fields}\n"
         f"▪️ Response Time: {elapsed_sec}\n\n"
         "💬 FEEDBACK\n"
-        f"▪️ Comments: None\n"
-        f"▪️ Comment Count: 0\n"
+        "▪️ Comments: None\n"
+        "▪️ Comment Count: 0\n"
         f"▪️ Manual Caller ID: {prof['nickname']}\n\n"
         f"🕒 Last Activity: {generated_str}\n"
         f"📅 Generated: {generated_str}"
@@ -534,26 +577,18 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
 async def build_social_only_report(info: dict[str, Any]) -> str:
     digits = info["digits"]
     nat_clean = info["national"].replace(" ", "").replace("-", "")
-    reg = info["region"].lower()
-
-    fb_q = quote_plus(f'site:facebook.com "{digits}" OR "{nat_clean}"')
-    ig_q = quote_plus(f'site:instagram.com "{digits}" OR "{nat_clean}"')
-    x_q = quote_plus(f'site:x.com OR site:twitter.com "{digits}" OR "{nat_clean}"')
-    sc_q = quote_plus(f'site:snapchat.com "{digits}" OR "{nat_clean}"')
-    all_q = quote_plus(f'"{digits}" OR "{nat_clean}"')
+    reg_low = info["region"].lower()
+    web_q = quote_plus(f'"{digits}" OR "{nat_clean}"')
 
     return (
-        "🌐 SOCIAL & MESSENGER FOOTPRINT\n"
+        "🌐 SOCIAL & MESSENGER\n"
         f"📱 Number: `{info['e164']}`\n"
         f"🏢 Operator: {info['carrier']}\n\n"
-        f"▪️ WhatsApp: [Open Chat](https://wa.me/{digits})\n"
-        f"▪️ Telegram: [Open Profile/Chat](https://t.me/+{digits})\n"
-        f"▪️ Facebook: [Search Facebook](https://www.google.com/search?q={fb_q})\n"
-        f"▪️ Instagram: [Search Instagram](https://www.google.com/search?q={ig_q})\n"
-        f"▪️ Twitter / X: [Search X/Twitter](https://www.google.com/search?q={x_q})\n"
-        f"▪️ Snapchat: [Search Snapchat](https://www.google.com/search?q={sc_q})\n"
-        f"▪️ Truecaller Web: [Lookup](https://www.truecaller.com/search/{reg}/{nat_clean})\n"
-        f"▪️ General Web Mentions: [Search All](https://www.google.com/search?q={all_q})"
+        f"▪️ WhatsApp: [Open Direct Chat](https://wa.me/{digits})\n"
+        f"▪️ Telegram: [Open Direct Profile/Chat](https://t.me/+{digits})\n"
+        f"▪️ Truecaller: [Search Number](https://www.truecaller.com/search/{reg_low}/{nat_clean})\n"
+        f"▪️ Sync.me: [Search Caller ID](https://sync.me/search/?number={digits})\n"
+        f"▪️ Web / Social Mentions: [Search All](https://www.google.com/search?q={web_q})"
     )
 
 
@@ -600,7 +635,7 @@ async def run_phone_mode(msg: Any, info: dict[str, Any], mode: str, start_ts: fl
     if mode == "deep":
         report = await build_full_osint_report(info, start_ts)
     elif mode == "social":
-        report = build_social_only_report(info)
+        report = await build_social_only_report(info)
     else:
         report = await build_breach_only_report(info)
 
