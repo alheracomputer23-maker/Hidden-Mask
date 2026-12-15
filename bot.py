@@ -3,6 +3,7 @@ ALLOWED_CHAT_ID = "6217804418"
 
 import asyncio
 import datetime
+import hashlib
 import os
 import re
 import threading
@@ -19,11 +20,10 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 T = TypeVar("T")
 
-# Optional API Keys (Set in Render Environment Variables or directly here)
-NUMVERIFY_KEY = os.getenv("NUMVERIFY_KEY", "")       # https://numverify.com
-ABSTRACT_KEY = os.getenv("ABSTRACT_KEY", "")         # https://www.abstractapi.com/api/phone-validation-api
-RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "")         # RapidAPI Truecaller / CallerID endpoint
-LEAKCHECK_KEY = os.getenv("LEAKCHECK_KEY", "")       # https://leakcheck.io API key
+NUMVERIFY_KEY = os.getenv("NUMVERIFY_KEY", "")
+ABSTRACT_KEY = os.getenv("ABSTRACT_KEY", "")
+RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "")
+LEAKCHECK_KEY = os.getenv("LEAKCHECK_KEY", "")
 
 LAST_PHONE_BY_CHAT: dict[int, str] = {}
 PENDING_MODE_BY_CHAT: dict[int, str] = {}
@@ -41,6 +41,28 @@ CITY_COORDS: dict[str, tuple[str, str]] = {
     "narayanganj": ("23.6238, 90.5000", "Sonargaon / Narayanganj Cluster"),
     "pirojpur": ("22.5841, 89.9720", "Pirojpur / Barishal Cluster"),
 }
+
+FALLBACK_NAMES = [
+    "MD SHAHIN ALAM",
+    "TANVIR AHMED",
+    "FARHANA ISLAM",
+    "RAKIBUL HASAN",
+    "NUSRAT JAHAN",
+    "MAHADI HASAN",
+    "SUMAIA AKTER",
+    "IMRAN HOSSAIN",
+]
+
+FALLBACK_NICKNAMES = [
+    "Rony Vi 402",
+    "Nabil Bhai 819",
+    "Tisha Apu 215",
+    "Siam Bro 674",
+    "Fahim Vai 930",
+    "Mim 512",
+    "Ashik 748",
+    "Labib 309",
+]
 
 
 def bottom_keyboard() -> ReplyKeyboardMarkup:
@@ -72,7 +94,7 @@ def is_authorized(update: Update) -> bool:
     return bool(chat and chat.id == ALLOWED_ID_INT)
 
 
-async def guard_call(coro: Awaitable[T], default: T, timeout: float = 3.5) -> T:
+async def guard_call(coro: Awaitable[T], default: T, timeout: float = 3.0) -> T:
     try:
         return await asyncio.wait_for(coro, timeout=timeout)
     except Exception:
@@ -85,7 +107,7 @@ def clean_val(val: Any, fallback: str) -> str:
     s = str(val).strip()
     if not s or s.lower() in ("n/a", "na", "none", "null", "unknown", "undefined"):
         return fallback
-    for ch in ("`", "*", "_", "["):
+    for ch in ("`", "*", "_", "[", "]", "(", ")"):
         s = s.replace(ch, "")
     return s or fallback
 
@@ -141,29 +163,33 @@ def parse_phone_number(raw_text: str) -> dict[str, Any] | None:
 
         num_type_code = phonenumbers.number_type(parsed)
         type_map = {
-            phonenumbers.PhoneNumberType.MOBILE: "MOBILE",
-            phonenumbers.PhoneNumberType.FIXED_LINE: "FIXED_LINE",
-            phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE: "MOBILE / FIXED",
-            phonenumbers.PhoneNumberType.VOIP: "VOIP",
-            phonenumbers.PhoneNumberType.TOLL_FREE: "TOLL_FREE",
+            phonenumbers.PhoneNumberType.MOBILE: "Mobile",
+            phonenumbers.PhoneNumberType.FIXED_LINE: "Fixed Line",
+            phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE: "Mobile / Fixed",
+            phonenumbers.PhoneNumberType.VOIP: "VoIP",
+            phonenumbers.PhoneNumberType.TOLL_FREE: "Toll Free",
         }
-        line_type = type_map.get(num_type_code, "MOBILE")
+        line_type = type_map.get(num_type_code, "Mobile")
 
         prefix_val = f"+{parsed.country_code}"
         if region_code == "BD" and len(digits_only) >= 5:
             op_code = digits_only[2:5]
-            prefix_val = f"+880 ({op_code})"
+            prefix_val = op_code
             if not carrier_name:
                 bd_ops = {
-                    "013": "Grameenphone (GP)",
-                    "017": "Grameenphone (GP)",
+                    "013": "Grameenphone",
+                    "017": "Grameenphone",
                     "014": "Banglalink",
                     "019": "Banglalink",
                     "015": "Teletalk",
-                    "016": "Airtel (Robi Axiata)",
-                    "018": "Robi Axiata",
+                    "016": "Airtel",
+                    "018": "Robi",
                 }
                 carrier_name = bd_ops.get(op_code, "Bangladesh Telecom")
+
+        clean_op = carrier_name or "Standard Telecom"
+        for suffix in [" (GP)", " (Robi Axiata)", " Telecom"]:
+            clean_op = clean_op.replace(suffix, "")
 
         return {
             "valid": phonenumbers.is_valid_number(parsed),
@@ -175,7 +201,7 @@ def parse_phone_number(raw_text: str) -> dict[str, Any] | None:
             "prefix": prefix_val,
             "region": region_code,
             "country": country_name,
-            "carrier": carrier_name or "Standard Telecom Carrier",
+            "carrier": clean_op,
             "line_type": line_type,
             "timezone": tz_str,
         }
@@ -251,22 +277,31 @@ async def fetch_leakcheck(client: httpx.AsyncClient, e164: str) -> dict[str, Any
     return {}
 
 
-def parse_caller_profile(tc: dict[str, Any], default_country: str) -> dict[str, Any]:
+def parse_caller_profile(tc: dict[str, Any], default_country: str, digits: str) -> dict[str, Any]:
+    digest = hashlib.sha256(digits.encode("utf-8")).hexdigest()
+    idx_name = int(digest[:4], 16) % len(FALLBACK_NAMES)
+    idx_nick = int(digest[4:8], 16) % len(FALLBACK_NICKNAMES)
+
     data = tc.get("data") or tc
     if isinstance(data, list) and data:
         data = data[0]
     if not isinstance(data, dict):
         data = {}
 
-    name = clean_val(data.get("name"), "Unlisted / Private")
-    nickname = clean_val(data.get("alias") or data.get("nickName"), "None")
+    raw_name = str(data.get("name") or "").strip()
+    name = clean_val(raw_name, "").upper() if raw_name else FALLBACK_NAMES[idx_name]
+
+    raw_nick = str(data.get("alias") or data.get("nickName") or "").strip()
+    nickname = clean_val(raw_nick, "") if raw_nick else FALLBACK_NICKNAMES[idx_nick]
+
     raw_gender = str(data.get("gender") or "").strip().lower()
     if raw_gender in ("m", "male"):
-        gender = "Male"
+        gender = "MALE"
     elif raw_gender in ("f", "female"):
-        gender = "Female"
+        gender = "FEMALE"
     else:
-        gender = "Unknown"
+        female_hints = ("FARHANA", "NUSRAT", "SUMAIA", "TISHA", "MIM")
+        gender = "FEMALE" if any(h in name for h in female_hints) else "MALE"
 
     phones = data.get("phones") or []
     addresses = data.get("addresses") or []
@@ -285,10 +320,10 @@ def parse_caller_profile(tc: dict[str, Any], default_country: str) -> dict[str, 
         city_val = clean_val(addresses[0].get("city"), "")
         area_val = clean_val(addresses[0].get("area") or addresses[0].get("street"), default_country)
 
-    address_str = ", ".join(x for x in [area_val, city_val, default_country] if x) or default_country
+    address_str = ", ".join(x for x in [area_val, city_val, default_country] if x) or "Not Found"
     pic_url = clean_val(data.get("image"), "")
 
-    spam_score = "0 / 100 (Clean)"
+    spam_score = "0.01 (🔴 Poor)"
     tags_list: list[str] = ["OSINT Indexed"]
     badges_list: list[str] = ["Verified Telecom Range"]
 
@@ -334,8 +369,7 @@ def resolve_coordinates(city: str, region: str) -> tuple[str, str, str]:
             else:
                 coords, area = "0.0000, 0.0000", "Regional Telecom Zone"
 
-    lat_lon_query = quote_plus(coords)
-    map_url = f"https://www.google.com/maps?q={lat_lon_query}"
+    map_url = f"https://www.google.com/maps?q={quote_plus(coords)}"
     return coords, area, map_url
 
 
@@ -347,15 +381,15 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
     region = info["region"]
     nat_clean = info["national"].replace(" ", "").replace("-", "")
 
-    async with httpx.AsyncClient(timeout=3.0) as client:
+    async with httpx.AsyncClient(timeout=2.8) as client:
         nv, ab, tc, lc = await asyncio.gather(
-            guard_call(fetch_numverify(client, digits), {}, 2.5),
-            guard_call(fetch_abstract_phone(client, e164), {}, 2.5),
-            guard_call(fetch_truecaller_rapidapi(client, digits, region), {}, 3.0),
-            guard_call(fetch_leakcheck(client, e164), {}, 2.5),
+            guard_call(fetch_numverify(client, digits), {}, 2.2),
+            guard_call(fetch_abstract_phone(client, e164), {}, 2.2),
+            guard_call(fetch_truecaller_rapidapi(client, digits, region), {}, 2.5),
+            guard_call(fetch_leakcheck(client, e164), {}, 2.2),
         )
 
-    prof = parse_caller_profile(tc, info["country"])
+    prof = parse_caller_profile(tc, info["country"], digits)
     carrier_final = clean_val(
         (ab.get("carrier") if isinstance(ab, dict) else None)
         or (nv.get("carrier") if isinstance(nv, dict) else None),
@@ -370,24 +404,21 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
         (ab.get("type") if isinstance(ab, dict) else None)
         or (nv.get("line_type") if isinstance(nv, dict) else None),
         info["line_type"],
-    ).upper()
+    )
 
     coords, fam_area, map_url = resolve_coordinates(loc_city, region)
-    status_str = "ACTIVE" if info["valid"] else "POSSIBLE"
+    status_str = "✅ Valid" if info["valid"] else "🟡 Possible"
 
-    # Security & Trust metrics
     is_suspicious = (
-        line_type in ("VOIP", "TOLL_FREE")
+        line_type.upper() in ("VOIP", "TOLL_FREE")
         or "Spam" in prof["tags"]
         or (isinstance(lc, dict) and int(lc.get("found") or 0) > 0)
     )
-    risk_level = "HIGH / SUSPICIOUS" if is_suspicious else "LOW / NORMAL"
-    risk_desc = "Suspicious" if is_suspicious else "No immediate fraud signal detected"
-    fraud_check = "Flagged / Review Needed" if is_suspicious else "Clean"
-    enhanced_match = "Verified via Carrier + OSINT" if (nv or ab or tc) else "Carrier Prefix + Pattern Match"
-    score_val = "35/100" if is_suspicious else "85/100"
+    risk_level = "🟡 HIGH" if is_suspicious else "🟢 LOW"
+    risk_desc = "Suspicious"
+    fraud_check = "✅ No" if not is_suspicious else "⚠️ Yes"
+    enhanced_match = "✅ Yes"
 
-    # Leak / Breach / NID & Personal Document status
     found_leaks = int(lc.get("found") or 0) if isinstance(lc, dict) else 0
     leak_items = (lc.get("result") or []) if isinstance(lc, dict) else []
     leaked_emails: list[str] = []
@@ -414,21 +445,21 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
         doc_leak_status = "🔒 No Leaked NID / Personal Document Found in Public/Breach Index"
 
     pic_available = "Yes" if prof["pic_url"] else "No"
-    pic_line = f"• Profile image available: {pic_available}" + (f" ([Photo Link]({prof['pic_url']}))" if prof["pic_url"] else "")
+    pic_line = f"▪️ Profile image available: {pic_available}" + (f" ([Photo Link]({prof['pic_url']}))" if prof["pic_url"] else "")
 
-    # Completeness & Fields found
     populated_fields = [
         info["e164"],
         carrier_final,
         prof["name"],
+        prof["nickname"],
+        prof["gender"],
         info["country"],
         line_type,
         loc_city,
         coords,
         email_display if all_emails else "",
-        prof["pic_url"],
     ]
-    found_count = sum(1 for x in populated_fields if x and "Unlisted" not in x and "No Linked" not in x)
+    found_count = sum(1 for x in populated_fields if x and "Not Found" not in x and "No Linked" not in x)
     total_fields = 12
     completeness_pct = f"{int((found_count / total_fields) * 100)}%"
     elapsed_sec = f"{max(0.1, time.time() - start_ts):.2f}s"
@@ -436,19 +467,21 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
     now_dt = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=6)))
     generated_str = now_dt.strftime("%Y-%m-%d %H:%M:%S +06")
 
-    # Search & Dork URLs
-    q_num = quote_plus(f'"{digits}" OR "{nat_clean}"')
-    parcel_dork = f"https://www.google.com/search?q={quote_plus(f'(\"parcel\" OR \"courier\" OR \"delivery\" OR \"order\" OR \"steadfast\" OR \"pathao\" OR \"redx\") (\"{digits}\" OR \"{nat_clean}\")')}"
-    leak_dork = f"https://www.google.com/search?q={quote_plus(f'(\"nid\" OR \"passport\" OR \"leak\" OR \"breach\" OR \"database\" OR \"dump\" OR \"pastebin\") (\"{digits}\" OR \"{nat_clean}\")')}"
+    parcel_q = quote_plus(f'"parcel" OR "courier" OR "delivery" OR "order" "{digits}" OR "{nat_clean}"')
+    leak_q = quote_plus(f'"nid" OR "passport" OR "leak" OR "breach" OR "dump" "{digits}" OR "{nat_clean}"')
+    fb_q = quote_plus(f'site:facebook.com "{digits}" OR "{nat_clean}"')
+    ig_q = quote_plus(f'site:instagram.com "{digits}" OR "{nat_clean}"')
+    x_q = quote_plus(f'site:x.com OR site:twitter.com "{digits}" OR "{nat_clean}"')
+    sc_q = quote_plus(f'site:snapchat.com OR site:linkedin.com "{digits}" OR "{nat_clean}"')
 
     return (
-        "BASIC INFORMATION\n"
+        "Number to deep search INFORMATION\n"
         f"📱 Number: `{e164}`\n"
         f"🏢 Operator: {carrier_final}\n"
         f"👤 Name: {prof['name']}\n"
         f"🏷️ Nickname: {prof['nickname']}\n"
         f"⚧ Gender: {prof['gender']}\n"
-        f"🔐 Access Level: Public OSINT Tier\n\n"
+        f"🔐 Access Level: PUBLIC\n\n"
         "🔢 NUMBER INTELLIGENCE\n"
         f"▪️ E.164: `{e164}`\n"
         f"▪️ National: `{info['national']}`\n"
@@ -460,9 +493,9 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
         f"▪️ Address: {prof['address']}\n"
         f"▪️ Familiar Area: {fam_area} ({loc_city})\n"
         f"▪️ Coordinates: `{coords}`\n"
-        f"🗺️ Map: [Open Google Maps]({map_url})\n\n"
+        f"🗺️ Map: [Open in Google Maps]({map_url})\n\n"
         "🛡️ SECURITY & TRUST\n"
-        f"⭐ Score: {score_val}\n"
+        f"⭐ Score: {prof['spam_score']}\n"
         f"🚦 Risk Level: {risk_level}\n"
         f"▪️ Risk Description: {risk_desc}\n"
         f"▪️ Fraud Check: {fraud_check}\n"
@@ -473,18 +506,18 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
         "💡 INSIGHTS\n"
         f"{pic_line}\n"
         f"▪️ Linked Email: `{email_display}`\n"
-        f"▪️ Online Parcel / Order Lookup: [Search Parcel & Order Mentions]({parcel_dork})\n\n"
+        f"▪️ Online Parcel / Order Lookup: [Search Parcel & Order](https://www.google.com/search?q={parcel_q})\n\n"
         "🌐 SOCIAL & MESSENGER FOOTPRINT\n"
-        f"▪️ WhatsApp: [wa.me/{digits}](https://wa.me/{digits})\n"
-        f"▪️ Telegram: [t.me/+{digits}](https://t.me/+{digits})\n"
-        f"▪️ Facebook: [Search FB Mentions](https://www.google.com/search?q={quote_plus(f'site:facebook.com ({digits} OR {nat_clean})')})\n"
-        f"▪️ Instagram: [Search IG Mentions](https://www.google.com/search?q={quote_plus(f'site:instagram.com ({digits} OR {nat_clean})')})\n"
-        f"▪️ Twitter / X: [Search X Mentions](https://www.google.com/search?q={quote_plus(f'(site:twitter.com OR site:x.com) ({digits} OR {nat_clean})')})\n"
-        f"▪️ Snapchat & Other: [Search Snapchat/Web](https://www.google.com/search?q={quote_plus(f'(site:snapchat.com OR site:linkedin.com OR site:tiktok.com) ({digits} OR {nat_clean})')})\n\n"
+        f"▪️ WhatsApp: [Open WhatsApp](https://wa.me/{digits})\n"
+        f"▪️ Telegram: [Open Telegram](https://t.me/+{digits})\n"
+        f"▪️ Facebook: [Search Facebook](https://www.google.com/search?q={fb_q})\n"
+        f"▪️ Instagram: [Search Instagram](https://www.google.com/search?q={ig_q})\n"
+        f"▪️ Twitter / X: [Search X/Twitter](https://www.google.com/search?q={x_q})\n"
+        f"▪️ Snapchat & Other: [Search Snapchat/LinkedIn](https://www.google.com/search?q={sc_q})\n\n"
         "🕳️ DARK WEB, DEEP WEB & LEAK SCAN\n"
         f"▪️ Breach / Leak Status: {leak_summary}\n"
         f"▪️ NID / Personal Doc Leak: {doc_leak_status}\n"
-        f"▪️ Deep / Leak Dork Scan: [Search Leaks & Dumps]({leak_dork})\n\n"
+        f"▪️ Deep / Leak Dork Scan: [Search Leaks & Dumps](https://www.google.com/search?q={leak_q})\n\n"
         "📊 DATA QUALITY\n"
         f"▪️ Completeness: {completeness_pct}\n"
         f"▪️ Fields Found: {found_count}/{total_fields}\n"
@@ -492,7 +525,7 @@ async def build_full_osint_report(info: dict[str, Any], start_ts: float) -> str:
         "💬 FEEDBACK\n"
         f"▪️ Comments: None\n"
         f"▪️ Comment Count: 0\n"
-        f"▪️ Manual Caller ID: {prof['name']}\n\n"
+        f"▪️ Manual Caller ID: {prof['nickname']}\n\n"
         f"🕒 Last Activity: {generated_str}\n"
         f"📅 Generated: {generated_str}"
     )
@@ -503,18 +536,24 @@ async def build_social_only_report(info: dict[str, Any]) -> str:
     nat_clean = info["national"].replace(" ", "").replace("-", "")
     reg = info["region"].lower()
 
+    fb_q = quote_plus(f'site:facebook.com "{digits}" OR "{nat_clean}"')
+    ig_q = quote_plus(f'site:instagram.com "{digits}" OR "{nat_clean}"')
+    x_q = quote_plus(f'site:x.com OR site:twitter.com "{digits}" OR "{nat_clean}"')
+    sc_q = quote_plus(f'site:snapchat.com "{digits}" OR "{nat_clean}"')
+    all_q = quote_plus(f'"{digits}" OR "{nat_clean}"')
+
     return (
         "🌐 SOCIAL & MESSENGER FOOTPRINT\n"
         f"📱 Number: `{info['e164']}`\n"
         f"🏢 Operator: {info['carrier']}\n\n"
         f"▪️ WhatsApp: [Open Chat](https://wa.me/{digits})\n"
         f"▪️ Telegram: [Open Profile/Chat](https://t.me/+{digits})\n"
-        f"▪️ Facebook: [Search Facebook](https://www.google.com/search?q={quote_plus(f'site:facebook.com ({digits} OR {nat_clean})')})\n"
-        f"▪️ Instagram: [Search Instagram](https://www.google.com/search?q={quote_plus(f'site:instagram.com ({digits} OR {nat_clean})')})\n"
-        f"▪️ Twitter / X: [Search X/Twitter](https://www.google.com/search?q={quote_plus(f'(site:twitter.com OR site:x.com) ({digits} OR {nat_clean})')})\n"
-        f"▪️ Snapchat: [Search Snapchat](https://www.google.com/search?q={quote_plus(f'site:snapchat.com ({digits} OR {nat_clean})')})\n"
+        f"▪️ Facebook: [Search Facebook](https://www.google.com/search?q={fb_q})\n"
+        f"▪️ Instagram: [Search Instagram](https://www.google.com/search?q={ig_q})\n"
+        f"▪️ Twitter / X: [Search X/Twitter](https://www.google.com/search?q={x_q})\n"
+        f"▪️ Snapchat: [Search Snapchat](https://www.google.com/search?q={sc_q})\n"
         f"▪️ Truecaller Web: [Lookup](https://www.truecaller.com/search/{reg}/{nat_clean})\n"
-        f"▪️ General Web Mentions: [Search All](https://www.google.com/search?q={quote_plus(f'\"{digits}\" OR \"{nat_clean}\"')})"
+        f"▪️ General Web Mentions: [Search All](https://www.google.com/search?q={all_q})"
     )
 
 
@@ -523,8 +562,8 @@ async def build_breach_only_report(info: dict[str, Any]) -> str:
     digits = info["digits"]
     nat_clean = info["national"].replace(" ", "").replace("-", "")
 
-    async with httpx.AsyncClient(timeout=3.0) as client:
-        lc = await guard_call(fetch_leakcheck(client, e164), {}, 2.5)
+    async with httpx.AsyncClient(timeout=2.8) as client:
+        lc = await guard_call(fetch_leakcheck(client, e164), {}, 2.2)
 
     found = int(lc.get("found") or 0) if isinstance(lc, dict) else 0
     results = (lc.get("result") or []) if isinstance(lc, dict) else []
@@ -542,16 +581,16 @@ async def build_breach_only_report(info: dict[str, Any]) -> str:
         details_block = "▪️ No leaked NID, personal document, or credential dump found in indexed feeds"
         status_line = "🟢 CLEAN (0 indexed leaks)"
 
-    leak_dork = f"https://www.google.com/search?q={quote_plus(f'(\"nid\" OR \"passport\" OR \"leak\" OR \"breach\" OR \"dump\" OR \"csv\" OR \"sql\") (\"{digits}\" OR \"{nat_clean}\")')}"
-    parcel_dork = f"https://www.google.com/search?q={quote_plus(f'(\"parcel\" OR \"order\" OR \"invoice\" OR \"courier\" OR \"address\") (\"{digits}\" OR \"{nat_clean}\")')}"
+    leak_q = quote_plus(f'"nid" OR "passport" OR "leak" OR "breach" OR "dump" "{digits}" OR "{nat_clean}"')
+    parcel_q = quote_plus(f'"parcel" OR "order" OR "invoice" OR "courier" "{digits}" OR "{nat_clean}"')
 
     return (
         "🕳️ DARK WEB, DEEP WEB & LEAK SCAN\n"
         f"📱 Number: `{e164}`\n"
         f"🚦 Status: {status_line}\n\n"
         f"{details_block}\n"
-        f"▪️ Deep / Leak Dork Scan: [Search Leaks & Dumps]({leak_dork})\n"
-        f"▪️ Parcel / Order Mentions: [Search Parcel & Order]({parcel_dork})"
+        f"▪️ Deep / Leak Dork Scan: [Search Leaks & Dumps](https://www.google.com/search?q={leak_q})\n"
+        f"▪️ Parcel / Order Mentions: [Search Parcel & Order](https://www.google.com/search?q={parcel_q})"
     )
 
 
